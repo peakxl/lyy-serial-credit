@@ -1,133 +1,136 @@
-# Crédito remoto por puerto serie — máquina de gancho (placa YJSK-XS V2.0)
+# Remote credit over a serial port — claw machine (YJSK-XS V2.0 board)
 
-Ejemplo para añadir partidas a una máquina de gancho desde un ordenador (y, más adelante, desde un ESP32) a través del puerto serie «Le Yao Yao» (LYY) de la placa base. Incluye un script de pruebas por línea de comandos y una pequeña web con código QR.
+[Español](README.es.md) · **English**
 
-> ⚠️ Úsalo solo en máquinas propias. No modifica la configuración de la máquina y no usa ninguna plataforma externa.
+Example of adding plays to a claw machine from a computer (and later from an ESP32) through the mainboard's "Le Yao Yao" (LYY) serial port. It includes a command-line test script and a small web page with a QR code.
 
-**Fecha de la prueba:** 15/12/2026
-**Resultado:** ✅ Un ordenador puede añadir créditos a la máquina enviando una trama por el puerto serie «Le Yao Yao» (LYY). No hace falta relé ni soldar.
+> ⚠️ Use it only on your own machines. It does not change the machine's settings and does not use any external platform.
+
+**Test date:** 2026-12-15
+**Result:** ✅ A computer can add credits to the machine by sending one frame over the LYY serial port. No relay and no soldering needed.
 
 ---
 
-## 1. Qué se ha probado
+## 1. What was tested
 
-- Placa base de la máquina: **YJSK-XS V2.0**.
-- Puerto: conector blanco de 5 pines (tipo XH, paso 2,54 mm), en la parte inferior central de la placa, con la serigrafía de «Le Yao Yao» (LYY) en caracteres chinos.
-- Adaptador USB-TTL **CH340** (AZ-Delivery) con el puente amarillo en **5V**.
-- Ordenador: Mac con Python 3 y `pyserial`.
+- Machine mainboard: **YJSK-XS V2.0**.
+- Port: white 5-pin connector (XH type, 2.54 mm pitch), bottom middle of the board, silkscreened "Le Yao Yao" (LYY) in Chinese characters.
+- USB-TTL adapter **CH340** (AZ-Delivery) with the yellow jumper on **5V**.
+- Computer: Mac with Python 3 and `pyserial`.
 
-## 2. Conexión
+## 2. Wiring
 
-Pines del conector, contados **de arriba abajo**:
+Connector pins, counted **from top to bottom**:
 
-| Pin | Función | Conectar a |
+| Pin | Function | Connect to |
 |---|---|---|
-| 1 | +5 V | **NO conectar** |
-| 2 | Señal (RX de la placa) | **TXD** del adaptador |
-| 3 | Señal (TX de la placa) | **RXD** del adaptador |
-| 4 | GND | **GND** del adaptador |
-| 5 | **12 V** | **NO conectar nunca** (quema el adaptador) |
+| 1 | +5 V | **Do NOT connect** |
+| 2 | Signal (board RX) | Adapter **TXD** |
+| 3 | Signal (board TX) | Adapter **RXD** |
+| 4 | GND | Adapter **GND** |
+| 5 | **12 V** | **NEVER connect** (it burns the adapter) |
 
-Colores de los cables usados en la prueba: pin 2 **blanco**, pin 3 **morado**, pin 4 **azul** (azul = GND del adaptador, confirmado). Blanco = TXD y morado = RXD (confirmado). Los tres cables van en el mismo orden, sin cruzarse: los pines **TXD, RXD, GND** del adaptador corresponden, por orden, a los pines **2, 3 y 4** de la placa. Se puede usar un cable plano de 3 hilos.
+Wire colours used in the test: pin 2 **white**, pin 3 **purple**, pin 4 **blue** (blue = adapter GND, white = TXD, purple = RXD; all confirmed). The three wires run in the same order without crossing: adapter pins **TXD, RXD, GND** go, in order, to board pins **2, 3 and 4**. A flat 3-wire cable works.
 
-Avisos importantes:
-- Los pines **VCC / 5V / 3V3 del adaptador no se conectan**.
-- El **puente amarillo** del adaptador tiene que estar puesto en la posición **5V**. Sin el puente, el chip CH340 se queda sin alimentación: el LED se enciende, pero el ordenador no detecta el puerto.
-- Hacer las conexiones con la máquina **apagada**.
-- Si la placa no responde, intercambiar los cables de los pines 2 y 3. Un cruce equivocado no daña nada a estos niveles.
-- Los conectores Dupont hembra quedan algo flojos en el conector XH. Conviene sujetarlos con cinta.
+Important:
+- The adapter's **VCC / 5V / 3V3 pins are not connected**.
+- The adapter's **yellow jumper** must be in the **5V** position. Without it the CH340 chip has no power: the LED lights up but the computer does not see the port.
+- Do the wiring with the machine **switched off**.
+- If the board does not answer, swap the wires on pins 2 and 3. A wrong guess does no harm at these levels.
+- Female Dupont connectors sit a bit loose on the XH header. Hold them in place with tape.
 
-## 3. Protocolo (resumen)
+## 3. Protocol (summary)
 
-- Serie **38400 baudios, 8 bits, sin paridad, 1 bit de parada**, TTL 5 V.
-- Trama: `AA | LEN | INDEX | CMD | DATOS… | CHECK | DD`
-  - `LEN` = número de bytes de INDEX + CMD + DATOS + CHECK
-  - `INDEX` = `01` el ordenador (maestro), `02` la placa
-  - `CHECK` = XOR de LEN, INDEX, CMD y todos los bytes de datos
-  - Los valores de 2 bytes van en little-endian.
-- El ordenador es el maestro: la placa solo responde y nunca habla primero.
+- Serial **38400 baud, 8 data bits, no parity, 1 stop bit**, 5 V TTL.
+- Frame: `AA | LEN | INDEX | CMD | DATA… | CHECK | DD`
+  - `LEN` = number of bytes of INDEX + CMD + DATA + CHECK
+  - `INDEX` = `01` the computer (master), `02` the board
+  - `CHECK` = XOR of LEN, INDEX, CMD and every data byte
+  - 2-byte values are little-endian.
+- The computer is the master: the board only answers and never talks first.
 
-| Comando | Envío | Respuesta de la placa |
+| Command | Sent | Board reply |
 |---|---|---|
-| `01` Consulta de enlace | `AA 0B 01 01 00 00 00 00 00 00 00 00 0B DD` | `AA 05 02 01 <id 2 bytes> CHK DD` |
-| `03` Añadir crédito (1 moneda) | `AA 08 01 03 <seq> 01 00 01 00 CHK DD` | `AA 04 02 03 01 04 DD` = éxito (`00` = fallo) |
+| `01` Link status query | `AA 0B 01 01 00 00 00 00 00 00 00 00 0B DD` | `AA 05 02 01 <2-byte id> CHK DD` |
+| `03` Add credit (1 coin) | `AA 08 01 03 <seq> 01 00 01 00 CHK DD` | `AA 04 02 03 01 04 DD` = success (`00` = failure) |
 
-**Número de secuencia (`seq`):** cada crédito nuevo lleva `seq + 1`, empezando en `0x10`. Si un crédito no recibe respuesta y se reenvía, se repite **el mismo** `seq`, para que la placa no lo cuente dos veces.
+**Sequence number (`seq`):** every new credit uses `seq + 1`, starting at `0x10`. When a credit gets no reply and is resent, it keeps **the same** `seq`, so the board does not count it twice.
 
-## 4. Resultados reales (15/12/2026)
+## 4. Real results (2026-12-15)
 
 ```
-Consulta   TX  AA 0B 01 01 00 00 00 00 00 00 00 00 0B DD
-           RX  AA 05 02 01 EB 18 F5 DD        -> respuesta válida, id 6379
-Crédito    TX  AA 08 01 03 10 01 00 01 00 1A DD   (seq 0x10)
-           RX  AA 04 02 03 01 04 DD           -> ÉXITO, la máquina mostró +1
-Crédito    TX  AA 08 01 03 11 01 00 01 00 1B DD   (seq 0x11)
-           RX  AA 04 02 03 01 04 DD           -> ÉXITO
-Crédito    TX  AA 08 01 03 12 01 00 01 00 18 DD   (seq 0x12)
-           RX  (sin respuesta)                -> pendiente de revisar
+Query      TX  AA 0B 01 01 00 00 00 00 00 00 00 00 0B DD
+           RX  AA 05 02 01 EB 18 F5 DD        -> valid reply, id 6379
+Credit     TX  AA 08 01 03 10 01 00 01 00 1A DD   (seq 0x10)
+           RX  AA 04 02 03 01 04 DD           -> SUCCESS, the machine showed +1
+Credit     TX  AA 08 01 03 11 01 00 01 00 1B DD   (seq 0x11)
+           RX  AA 04 02 03 01 04 DD           -> SUCCESS
+Credit     TX  AA 08 01 03 12 01 00 01 00 18 DD   (seq 0x12)
+           RX  (no reply)                     -> to be checked
 ```
 
-Observaciones:
-- Al conectar y desconectar cables llegaron algunos bytes sueltos `00` (ruido de contacto). No afectan.
-- El tercer crédito (`seq 0x12`), enviado 5 s después del segundo, no recibió respuesta. **Pendiente:** confirmar si la máquina lo sumó, y en caso contrario reenviarlo con el mismo `seq`. Probablemente fue un mal contacto. Una aplicación real debe reintentar con el mismo `seq` cuando no hay respuesta.
-- **Página QR** (`qr_credit_server.py`) probada con la máquina real el 15/12/2026: el móvil escanea el QR, pulsa el botón y la máquina suma +1.
-- **Pendiente:** comprobar que el monedero físico sigue funcionando con normalidad.
+Notes:
+- While plugging and unplugging wires, a few stray `00` bytes arrived (contact noise). They do no harm.
+- The third credit (`seq 0x12`), sent 5 s after the second, got no reply. **To do:** confirm whether the machine counted it; if not, resend it with the same `seq`. It was probably a bad contact. A real application must retry with the same `seq` when there is no reply.
+- **QR page** (`qr_credit_server.py`) tested on the real machine on 2026-12-15: the phone scans the QR, taps the button and the machine adds +1.
+- **To do:** check that the physical coin acceptor still works normally.
 
-## 5. Cómo usar el script
+## 5. Using the script
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install pyserial
-.venv/bin/python lyy_test.py selftest                       # comprobación sin hardware
-.venv/bin/python lyy_test.py ports                          # buscar el puerto (/dev/cu.usbserial-XXXX)
-.venv/bin/python lyy_test.py query  /dev/cu.usbserial-XXXX  # ¿responde la placa?
-.venv/bin/python lyy_test.py credit /dev/cu.usbserial-XXXX 0x11   # 1 crédito, seq 0x11
-.venv/bin/python lyy_test.py watch  /dev/cu.usbserial-XXXX 600    # consulta cada 0,5 s y, en cuanto
-                                                                  # la placa responda, envía 1 crédito
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python lyy_test.py selftest                       # check without hardware
+.venv/bin/python lyy_test.py ports                          # find the port (/dev/cu.usbserial-XXXX)
+.venv/bin/python lyy_test.py query  /dev/cu.usbserial-XXXX  # does the board answer?
+.venv/bin/python lyy_test.py credit /dev/cu.usbserial-XXXX 0x11   # 1 credit, seq 0x11
+.venv/bin/python lyy_test.py watch  /dev/cu.usbserial-XXXX 600    # query every 0.5 s; as soon as
+                                                                  # the board answers, send 1 credit
 ```
 
-Prueba de bucle del adaptador (sin la máquina): unir TXD y RXD con un cable y ejecutar `query`. Se tiene que recibir exactamente lo enviado.
+Adapter loopback test (without the machine): join TXD and RXD with one wire and run `query`. You must read back exactly what was sent.
 
-## 6. Página web con código QR
+On Windows the port is called `COM3`, `COM4`, … instead of `/dev/cu.usbserial-XXXX`.
 
-`qr_credit_server.py` monta una pequeña web en el ordenador conectado a la máquina. El invitado escanea un código QR con el móvil, se abre una página con el botón **«Añadir 1 partida»** y, al pulsarlo, el ordenador envía 1 crédito a la máquina.
+## 6. QR code web page
+
+`qr_credit_server.py` runs a small web page on the computer connected to the machine. A guest scans a QR code with their phone, a page with the **"Añadir 1 partida"** (add 1 play) button opens, and tapping it makes the computer send 1 credit to the machine.
 
 ```bash
-.venv/bin/pip install pyserial qrcode
-.venv/bin/python qr_credit_server.py                 # detecta el adaptador solo
-.venv/bin/python qr_credit_server.py --dry-run       # prueba sin máquina
+.venv/bin/python qr_credit_server.py                 # finds the adapter by itself
+.venv/bin/python qr_credit_server.py --dry-run       # test without the machine
 ```
 
-- Al arrancar, el servidor consulta la placa y muestra si responde. También muestra la dirección de la página para invitados.
-- Para ver e imprimir el QR, abrir **http://localhost:8080/qr** en el mismo ordenador.
-- El móvil tiene que estar en la **misma red Wi-Fi** que el ordenador.
-- El enlace del QR lleva un código secreto (`?t=...`). Sin ese código, la página no funciona. Por defecto se genera uno nuevo en cada arranque, así que hay que reimprimir el QR. Para que sea fijo, usar `--token MICODIGO`.
-- Entre dos créditos tiene que pasar un tiempo mínimo, para todos los usuarios: `--cooldown 5` (segundos, valor por defecto).
-- Cada pulsación envía 1 moneda. Si la placa no responde, se reenvía hasta 2 veces con el mismo `seq`. El último `seq` se guarda en `.lyy_seq` para seguir la numeración después de reiniciar.
+- At start-up the server queries the board, shows whether it answers, and prints the guest page address.
+- To view and print the QR, open **http://localhost:8080/qr** on the same computer.
+- The phone must be on the **same Wi-Fi network** as the computer.
+- The QR link carries a secret code (`?t=...`); without it the page does not work. By default a new one is generated at every start, so the QR must be reprinted. Use `--token MYCODE` to keep it fixed.
+- Minimum time between two credits, for all users: `--cooldown 5` (seconds, default).
+- Every tap sends 1 coin. If the board does not answer, it is resent up to 2 times with the same `seq`. The last `seq` is saved in `.lyy_seq` so numbering continues after a restart.
 
-## 7. Normas de seguridad
+## 7. Safety rules
 
-- Como máximo **1 crédito por comando** (el script lo impone).
-- Usar solo los comandos `01`, `03` y `05`. **No** usar el comando `06` (configurar parámetros) ni otros, porque pueden cambiar la configuración de la máquina.
-- No conectar nunca los pines de alimentación (1 = 5 V, 5 = 12 V).
+- At most **1 credit per command** (the scripts enforce it).
+- Use only commands `01`, `03` and `05`. Do **not** use command `06` (set parameters) or any other: they can change the machine's settings.
+- Never connect the power pins (1 = 5 V, 5 = 12 V).
 
-## 8. Siguiente paso: ESP32 + NFC
+## 8. Next step: ESP32 + NFC
 
-El mismo protocolo puede salir de un ESP32 por una UART a 38400 8N1. El microcontrolador solo tiene que:
-1. Enviar la consulta `01` al arrancar y comprobar la respuesta.
-2. Al leer una etiqueta NFC válida, enviar la trama `03` con 1 moneda y un `seq` nuevo.
-3. Esperar `AA 04 02 03 01 04 DD`. Si no llega en ~1 s, reenviar con el mismo `seq`.
+An ESP32 can speak the same protocol on a UART at 38400 8N1. The microcontroller only has to:
+1. Send query `01` at start-up and check the reply.
+2. When a valid NFC tag is read, send frame `03` with 1 coin and a new `seq`.
+3. Wait for `AA 04 02 03 01 04 DD`. If it does not arrive within ~1 s, resend with the same `seq`.
 
-⚠️ La placa trabaja con señales TTL de **5 V** y el ESP32 con **3,3 V**. Antes de conectarlo hay que adaptar los niveles (convertidor de nivel o divisor en la línea TX de la placa → RX del ESP32) y unir las masas (GND). Esta parte todavía **no** se ha probado.
+⚠️ The board uses **5 V** TTL signals and the ESP32 uses **3.3 V**. Before connecting, add level shifting (a level converter, or a divider on the board TX → ESP32 RX line) and join the grounds (GND). This part has **not** been tested yet.
 
-## Archivos
+## Files
 
-| Archivo | Qué hace |
+| File | What it does |
 |---|---|
-| `lyy_test.py` | Construye y analiza las tramas del protocolo; comandos `selftest`, `ports`, `listen`, `query`, `params`, `credit` y `watch` |
-| `qr_credit_server.py` | Servidor web: QR → página con botón → 1 crédito |
-| `requirements.txt` | Dependencias de Python (`pyserial`, `qrcode`) |
+| `lyy_test.py` | Builds and parses protocol frames; commands `selftest`, `ports`, `listen`, `query`, `params`, `credit` and `watch` |
+| `qr_credit_server.py` | Web server: QR → page with button → 1 credit |
+| `requirements.txt` | Python dependencies (`pyserial`, `qrcode`) |
 
-## Licencia
+## License
 
-MIT. Ver `LICENSE`.
+MIT. See `LICENSE`.
