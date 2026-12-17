@@ -47,7 +47,7 @@ Important:
   - `INDEX` = `01` the computer (master), `02` the board
   - `CHECK` = XOR of LEN, INDEX, CMD and every data byte
   - 2-byte values are little-endian.
-- The computer is the master: the board only answers and never talks first.
+- The computer is the master for queries and credits. The board sends only two frames on its own: the counters report `13` and the network-status question `19` (see section 7).
 
 | Command | Sent | Board reply |
 |---|---|---|
@@ -108,13 +108,58 @@ On Windows the port is called `COM3`, `COM4`, … instead of `/dev/cu.usbserial-
 - Minimum time between two credits, for all users: `--cooldown 5` (seconds, default).
 - Every tap sends 1 coin. If the board does not answer, it is resent up to 2 times with the same `seq`. The last `seq` is saved in `.lyy_seq` so numbering continues after a restart.
 
-## 7. Safety rules
+## 7. Reading the counters (coins in, dolls out)
+
+The protocol (V1.0.2.2, section 3.6) has a frame that the **board sends by itself**, command `13`. It reports what happened since its previous report:
+
+| Byte | Field |
+|---|---|
+| `Data[0]` | sequence number (the same number again = resent frame) |
+| `Data[1]` | fault code (0 = no fault) |
+| `Data[2]` | coins inserted (increment) |
+| `Data[3]` | **prizes out (dolls)** (increment) |
+| `Data[4]` | revenue (increment) |
+| `Data[5-6]` | reserved |
+
+Example: `AA 0A 02 13 10 00 03 01 03 00 00 0A DD` = seq 0x10, no fault, +3 coins, +1 prize, +3 revenue.
+
+The computer must answer `AA 03 01 13 11 DD`. Until it does, the board keeps resending the same frame with the same sequence number. The scripts answer every report, add each sequence number only once, and keep the totals in `.lyy_counters.json`. Every report is also written as one line in `lyy_counters.csv`.
+
+The board can also ask for the box network status (`AA 03 02 19 18 DD`). The scripts answer "signal 31, online" (`AA 05 01 19 1F 00 02 DD`). The PDF table says `LEN 03` for this answer but lists 2 data bytes, so the correct length is `05`.
+
+```bash
+.venv/bin/python lyy_test.py counters /dev/cu.usbserial-XXXX   # listen and add up (Ctrl+C to stop)
+.venv/bin/python lyy_test.py totals                            # totals and a per-day summary
+```
+
+`qr_credit_server.py` does the same in the background while it serves the QR page. See the totals at **http://localhost:8080/stats** on the same computer. Both commands also send the link query every few seconds (`--poll`, 10 s by default), as a real payment box does, in case the board only reports to a box it believes is connected.
+
+**Tested on a real claw machine on 2026-12-17** (board login id 5194, not the YJSK-XS of 15/12). It works:
+
+```
+13:57:13  RX AA 0A 02 13 1B 00 02 02 00 00 00 00 DD  -> +2 coins, +2 prizes (held since power-on, sent as soon as a box answered)
+14:01:13  RX AA 0A 02 13 1C 00 00 01 00 00 00 06 DD  -> +1 prize, ~10 s after the game
+14:03:40  board report seq 0x1F                       -> +1 coin (physical coin)
+          TX AA 03 01 13 11 DD after each report; the board did not resend them
+```
+
+- The board reports **each prize and each physical coin within seconds**, one report each.
+- **QR credits (`03`) are not counted as coins** in this report. Count paid plays on our side (`credits_sent` in `/stats`).
+- Revenue was always 0 on this board.
+- The counts start **when the computer is connected**. The machine's historical totals cannot be read with this protocol.
+- The first time, the board did not answer until TX and RX were swapped.
+- This board also sends `AA 04 02 D4 01 D3 DD` every second. Command `D4` is not in the PDF. It is not answered, and nothing seems to break. Untested idea: answer `AA 03 01 D4 D6 DD`.
+- Still to do: compare with the counters in the machine's menu.
+
+Live view: `python3 monitor.py` (needs `qr_credit_server.py` running) shows the dolls out, the coins and the latest reports, and beeps when a doll comes out.
+
+## 8. Safety rules
 
 - At most **1 credit per command** (the scripts enforce it).
-- Use only commands `01`, `03` and `05`. Do **not** use command `06` (set parameters) or any other: they can change the machine's settings.
+- Send only commands `01`, `03` and `05`, plus the answers to `13` and `19`. Do **not** use command `06` (set parameters) or any other: they can change the machine's settings.
 - Never connect the power pins (1 = 5 V, 5 = 12 V).
 
-## 8. Next step: ESP32 + NFC
+## 9. Next step: ESP32 + NFC
 
 An ESP32 can speak the same protocol on a UART at 38400 8N1. The microcontroller only has to:
 1. Send query `01` at start-up and check the reply.
@@ -127,8 +172,9 @@ An ESP32 can speak the same protocol on a UART at 38400 8N1. The microcontroller
 
 | File | What it does |
 |---|---|
-| `lyy_test.py` | Builds and parses protocol frames; commands `selftest`, `ports`, `listen`, `query`, `params`, `credit` and `watch` |
-| `qr_credit_server.py` | Web server: QR → page with button → 1 credit |
+| `lyy_test.py` | Builds and parses protocol frames; commands `selftest`, `ports`, `listen`, `query`, `params`, `credit`, `watch`, `counters` and `totals` |
+| `qr_credit_server.py` | Web server: QR → page with button → 1 credit; also reads the counters (`/stats`) |
+| `monitor.py` | Live terminal view of the dolls out and the coins (reads `/stats`) |
 | `requirements.txt` | Python dependencies (`pyserial`, `qrcode`) |
 
 ## License
