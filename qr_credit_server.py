@@ -20,7 +20,12 @@ Options:
   --cooldown S       minimum seconds between two credits, for everyone (default 5)
   --token T          secret put in the QR link; requests without it are refused
                      (default: random, printed at start-up)
+  --poll S           send the link query every S seconds, like a real box (default 10, 0 = off)
   --dry-run          do not open the serial port, pretend every credit succeeds
+
+Counters: the board's own reports (command 0x13: coins in, prizes out, revenue) are
+acknowledged and added up in .lyy_counters.json, each report is logged in lyy_counters.csv.
+See them at http://localhost:8080/stats on this computer, or with "lyy_test.py totals".
 """
 import argparse
 import glob
@@ -28,6 +33,7 @@ import html
 import io
 import json
 import os
+import queue
 import secrets
 import socket
 import sys
@@ -49,15 +55,26 @@ def log(*a):
 
 
 class Machine:
-    """Serialises access to the board; keeps the sequence number across restarts."""
+    """Owns the serial port. A reader thread receives every frame: the board's own
+    reports (0x13 counters, 0x19 network query) are answered at once, replies to our
+    commands are handed to the request waiting for them. Keeps the credit sequence
+    number and the counters across restarts."""
 
-    def __init__(self, port, dry_run=False):
+    def __init__(self, port, dry_run=False, poll=10.0):
         self.port = port
         self.dry_run = dry_run
-        self.lock = threading.Lock()
+        self.poll = poll
+        self.lock = threading.Lock()        # one command/reply exchange at a time
+        self.write_lock = threading.Lock()  # one writer at a time (requests + reader thread)
+        self.replies = queue.Queue()
         self.ser = None
         self.seq = self._load_seq()
         self.total = 0
+        self.counters = L.Counters()
+        if not dry_run:
+            threading.Thread(target=self._reader, daemon=True).start()
+            if poll:
+                threading.Thread(target=self._poller, daemon=True).start()
 
     def _load_seq(self):
         try:
@@ -70,44 +87,80 @@ class Machine:
         with open(SEQ_FILE, "w") as f:
             f.write(hex(self.seq))
 
-    def _open(self):
-        if self.ser is None:
-            self.ser = L.open_port(self.port)
-            log("serial opened", self.port)
-        return self.ser
+    def _send(self, frame):
+        with self.write_lock:
+            if self.ser is None:
+                raise OSError("serial port not open")
+            self.ser.write(frame)
 
-    def _close(self):
-        try:
-            if self.ser:
-                self.ser.close()
-        finally:
-            self.ser = None
+    def _reader(self):
+        buf = b""
+        while True:
+            try:
+                if self.ser is None:
+                    self.ser = L.open_port(self.port)
+                    log("serial opened", self.port)
+                buf += self.ser.read(64)
+            except Exception as e:  # unplugged etc.: retry every 2 s
+                if self.ser is not None:
+                    log("serial error:", e)
+                try:
+                    if self.ser:
+                        self.ser.close()
+                except Exception:
+                    pass
+                self.ser = None
+                buf = b""
+                time.sleep(2)
+                continue
+            frames, buf = L.split_frames(buf)
+            for fr in frames:
+                try:
+                    line = L.handle_board_push(fr, self.counters, self._send)
+                except Exception as e:
+                    line = f"could not answer board frame {L.hexs(fr)}: {e}"
+                if line:
+                    log(line)
+                elif fr[2] == 0x02 and fr[3] in (0x01, 0x03):
+                    self.replies.put(fr)
+
+    def _poller(self):
+        """Query the link now and then, like a real payment box does."""
+        while True:
+            time.sleep(self.poll)
+            self.query()
 
     def _exchange(self, frame, want_cmd):
-        ser = self._open()
-        ser.reset_input_buffer()
-        ser.write(frame)
-        buf = b""
-        t0 = time.time()
-        while time.time() - t0 < REPLY_TIMEOUT:
-            buf += ser.read(64)
-            for fr, ok, _ in L.parse(buf):
-                if L.is_board_reply(fr, ok, want_cmd):
-                    return fr, buf
-        return None, buf
+        while not self.replies.empty():  # drop stale replies
+            self.replies.get_nowait()
+        self._send(frame)
+        deadline = time.time() + REPLY_TIMEOUT
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                return None
+            try:
+                fr = self.replies.get(timeout=left)
+            except queue.Empty:
+                return None
+            if fr[3] == want_cmd:
+                return fr
+
+    def stats(self):
+        s = self.counters.state
+        return {k: s[k] for k in ("coins", "prizes", "revenue", "reports", "last_fault", "since", "updated")}
 
     def query(self):
         if self.dry_run:
             return True, "dry-run"
         with self.lock:
             try:
-                fr, buf = self._exchange(L.frame_query(), 0x01)
-            except Exception as e:  # serial unplugged etc.
-                self._close()
+                fr = self._exchange(L.frame_query(), 0x01)
+            except Exception as e:
                 return False, f"serial error: {e}"
         if fr:
             return True, f"board login id {int.from_bytes(fr[4:6], 'little')}"
-        return False, f"no reply (RX {L.hexs(buf) or 'nothing'})"
+        return False, "no reply"
 
     def credit(self):
         """Send exactly one coin. Returns (ok, message)."""
@@ -123,9 +176,8 @@ class Machine:
             for attempt in range(1 + RETRIES):
                 try:
                     log(f"credit seq 0x{self.seq:02X} try {attempt + 1} TX {L.hexs(frame)}")
-                    fr, buf = self._exchange(frame, 0x03)
+                    fr = self._exchange(frame, 0x03)
                 except Exception as e:
-                    self._close()
                     log("serial error:", e)
                     time.sleep(0.5)
                     continue
@@ -135,7 +187,7 @@ class Machine:
                         self.total += 1
                         return True, "ok"
                     return False, "board refused the credit"
-                log("no reply, RX", L.hexs(buf) or "nothing")
+                log("no reply")
             return False, "no reply from the machine"
 
 
@@ -251,8 +303,11 @@ def make_handler(machine, token, cooldown, public_url):
                 return self._send(200, page)
             if u.path == "/status" and self._token_ok(q):
                 ok, msg = machine.query()
-                return self._send(200, json.dumps({"ok": ok, "message": msg, "credits": machine.total}),
-                                  "application/json")
+                return self._send(200, json.dumps({"ok": ok, "message": msg, "credits": machine.total,
+                                                   "counters": machine.stats()}), "application/json")
+            if u.path == "/stats" and self.client_address[0] in ("127.0.0.1", "::1", local_ip()):
+                return self._send(200, json.dumps(dict(machine.stats(), credits_sent=machine.total),
+                                                  indent=1), "application/json")
             self._send(404, "<h1>404</h1>")
 
         def do_POST(self):
@@ -280,6 +335,7 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--cooldown", type=float, default=5)
     ap.add_argument("--token", default=None)
+    ap.add_argument("--poll", type=float, default=10)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -291,7 +347,8 @@ def main():
         serial_port = found[0]
 
     token = args.token or secrets.token_urlsafe(6)
-    machine = Machine(serial_port, dry_run=args.dry_run)
+    machine = Machine(serial_port, dry_run=args.dry_run, poll=args.poll)
+    time.sleep(0 if args.dry_run else 0.5)  # let the reader thread open the port
     ok, msg = machine.query()
     log("machine check:", "OK" if ok else "NOT RESPONDING", "-", msg)
 
@@ -300,11 +357,14 @@ def main():
     srv = ThreadingHTTPServer(("0.0.0.0", args.port), handler)
     log("guest page :", public_url)
     log("QR code    :", f"http://localhost:{args.port}/qr  (open on this computer)")
+    log("counters   :", f"http://localhost:{args.port}/stats  (open on this computer)")
     log("cooldown   :", args.cooldown, "s;  Ctrl+C to stop")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        log("stopped; credits sent:", machine.total)
+        s = machine.stats()
+        log("stopped; credits sent:", machine.total, "| board totals:", s["coins"], "coins,",
+            s["prizes"], "prizes,", s["revenue"], "revenue")
 
 
 if __name__ == "__main__":
